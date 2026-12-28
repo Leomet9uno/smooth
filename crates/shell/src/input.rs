@@ -1045,6 +1045,7 @@ impl App {
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
+            Key::Mixer => self.act(Act::Url("ms-settings:apps-volume".into()), self.keyboard()),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {
                 if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
