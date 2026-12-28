@@ -24,8 +24,6 @@ pub enum Key {
     Clips,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
     Sound,
-    /// Win+Alt+V: the mixer of Windows, which can send one app to another output.
-    Mixer,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -271,11 +269,6 @@ impl Machine {
             if !self.alt && ctrl && !self.shift && vk == 0x56 && on.win {
                 self.kept = true;
                 return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::Sound) };
-            }
-            // In games too: that is where the sound of one program has to go elsewhere. Ctrl+Alt is AltGr.
-            if self.alt && !ctrl && !self.shift && vk == 0x56 && (on.win || on.win_only) {
-                (self.kept, self.alt_kept) = (true, true);
-                return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::Mixer) };
             }
             if !self.alt && !ctrl {
                 let k = match vk {
@@ -669,27 +662,6 @@ mod tests {
         assert_eq!(m.step(LWIN, true, &ALL, 0, false), Verdict::default());
         assert_eq!(m.step(LWIN, false, &ALL, 0, true), Verdict::default());
         assert_eq!(m.step(LWIN, false, &ALL, 0, false).key, Some(Key::Win));
-    }
-    #[test]
-    fn win_alt_v_opens_the_mixer_of_windows() {
-        let (v, ctrl, shift) = (0x56, VK_LCONTROL.0, VK_LSHIFT.0);
-        let game = On { win_only: true, win: false, ..ALL };
-        for on in [&ALL, &game] {
-            for first in [[LWIN, ALT], [ALT, LWIN]] {
-                let r = run(&mut Machine::default(), on, &[(first[0], true), (first[1], true), (v, true), (v, true), (v, false), (ALT, false), (LWIN, false)]);
-                assert_eq!(r[2], Verdict { swallow: true, mask: true, key: Some(Key::Mixer) });
-                // Held down it stays one press, and nothing else comes of it.
-                assert_eq!(r[3], Verdict { swallow: true, mask: false, key: None });
-                assert!(r[4].swallow && r[5].mask);
-                assert!(r[4..].iter().all(|x| x.key.is_none()));
-            }
-        }
-        for other in [ctrl, shift] {
-            let r = run(&mut Machine::default(), &ALL, &[(LWIN, true), (ALT, true), (other, true), (v, true)]);
-            assert_eq!(r[3], Verdict::default());
-        }
-        let off = On { win: false, ..ALL };
-        assert_eq!(run(&mut Machine::default(), &off, &[(LWIN, true), (ALT, true), (v, true)])[2], Verdict::default());
     }
     #[test]
     fn stray_win_release_does_not_open_start() {
