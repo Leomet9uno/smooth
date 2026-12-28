@@ -142,6 +142,7 @@ Power = Energia
 Brightness = Fényerő
 Volume = Hangerő
 Volume mixer = Hangerőkeverő
+Windows volume mixer = Windows hangerőkeverő
 Quiet = Csendes
 Dark = Sötét
 Light = Világos

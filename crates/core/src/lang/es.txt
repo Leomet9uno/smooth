@@ -144,6 +144,7 @@ Power = Energía
 Brightness = Brillo
 Volume = Volumen
 Volume mixer = Mezclador de volumen
+Windows volume mixer = Mezclador de volumen de Windows
 Quiet = No molestar
 Dark = Oscuro
 Light = Claro

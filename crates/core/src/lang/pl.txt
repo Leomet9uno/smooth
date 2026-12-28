@@ -141,6 +141,7 @@ Power = Zasilanie
 Brightness = Jasność
 Volume = Głośność
 Volume mixer = Mikser głośności
+Windows volume mixer = Mikser głośności Windows
 Quiet = Cisza
 Dark = Ciemny
 Light = Jasny

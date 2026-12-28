@@ -144,6 +144,7 @@ Power = 電源
 Brightness = 亮度
 Volume = 音量
 Volume mixer = 音量混音程式
+Windows volume mixer = Windows 音量混音程式
 Quiet = 勿擾
 Dark = 深色
 Light = 淺色

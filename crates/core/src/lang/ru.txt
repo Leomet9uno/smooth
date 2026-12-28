@@ -141,6 +141,7 @@ Power = Питание
 Brightness = Яркость
 Volume = Громкость
 Volume mixer = Микшер громкости
+Windows volume mixer = Микшер громкости Windows
 Quiet = Без звука
 Dark = Тёмная
 Light = Светлая

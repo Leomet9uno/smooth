@@ -141,6 +141,7 @@ Power = Energia
 Brightness = Luminosità
 Volume = Volume
 Volume mixer = Mixer volume
+Windows volume mixer = Mixer volume di Windows
 Quiet = Silenzioso
 Dark = Scuro
 Light = Chiaro
