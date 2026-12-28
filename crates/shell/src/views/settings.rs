@@ -250,6 +250,11 @@ fn rows(l: &mut List, p: Page) {
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
+                tr("Where Start opens"),
+                tr("Automatic: like the other panels"),
+                picks!(cfg.bar.start_at, bar.start_at; tr("Automatic") => StartAt::Auto, tr("Button") => StartAt::Button, tr("Centre") => StartAt::Middle),
+            );
+            l.pick(
                 tr("Hide by itself"),
                 tr("Touch the screen edge to bring it back"),
                 picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
