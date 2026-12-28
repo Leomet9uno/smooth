@@ -194,6 +194,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
     }
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
+    // Only Windows can send one app to another output or microphone.
+    let label = tr("Windows volume mixer");
+    ui.icon_button(volume.cut_right(38.0), g::EQUALIZER, label, Act::Url("ms-settings:apps-volume".into())).tip = Some(label.into());
     volume.cut_right(6.0);
     ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
     a.cut_top(10.0);

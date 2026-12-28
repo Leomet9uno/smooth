@@ -144,6 +144,7 @@ Power = Güç
 Brightness = Parlaklık
 Volume = Ses düzeyi
 Volume mixer = Ses düzeyi karıştırıcısı
+Windows volume mixer = Windows ses düzeyi karıştırıcısı
 Quiet = Sessiz
 Dark = Koyu
 Light = Açık

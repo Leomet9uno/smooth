@@ -142,6 +142,7 @@ Power = Energie
 Brightness = Helligkeit
 Volume = Lautstärke
 Volume mixer = Lautstärkemixer
+Windows volume mixer = Windows-Lautstärkemixer
 Quiet = Ruhe
 Dark = Dunkel
 Light = Hell

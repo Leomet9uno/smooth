@@ -145,6 +145,7 @@ Power = Nguồn điện
 Brightness = Độ sáng
 Volume = Âm lượng
 Volume mixer = Bộ trộn âm lượng
+Windows volume mixer = Bộ trộn âm lượng Windows
 Quiet = Yên tĩnh
 Dark = Tối
 Light = Sáng
