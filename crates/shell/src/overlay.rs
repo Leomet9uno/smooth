@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{Edge, Island, StartAt};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -46,10 +46,23 @@ pub struct Cargo {
 
 /// Which island a panel grows out of, if it does.
 pub fn grows_from(st: &State, w: &What) -> Option<Island> {
-    if st.cfg.bar.floating_panels {
+    if floats(st, w) {
         None
     } else {
         panel_owner(w)
+    }
+}
+
+/// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
+pub fn floats(st: &State, w: &What) -> bool {
+    panel_owner(w).is_some() && (st.cfg.bar.floating_panels || *w == What::Start && st.cfg.bar.start_at != StartAt::Auto)
+}
+/// What a floating panel is centred on: the button it belongs to, or the screen for Start when that is chosen.
+fn floats_over(st: &State, ctx: Ctx, p: &Panel) -> Rect {
+    if p.what == What::Start && st.cfg.bar.start_at == StartAt::Middle {
+        rect(0.0, p.from.y, ctx.w, p.from.h)
+    } else {
+        p.from
     }
 }
 
@@ -414,7 +427,7 @@ impl Overlay {
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                w if st.cfg.bar.floating_panels && panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
+                w if floats(st, w) => layout::popover(st, cx.ctx, floats_over(st, cx.ctx, p), s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
@@ -435,7 +448,7 @@ impl Overlay {
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
-                        _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
+                        _ => (floats_over(st, cx.ctx, &p).cx(), if bottom { r.bottom() } else { r.y }),
                     };
                     let time = if p.what == What::Switcher { motion.popover().mul_f32(0.6) } else { motion.popover() };
                     s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
@@ -996,6 +1009,25 @@ mod tests {
             }
             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
+        }
+    }
+    #[test]
+    fn start_opens_where_it_is_told_to() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let from = rect(700.0, 1030.0, 40.0, 40.0);
+        let x = |st: &State, what| layout::popover(st, ctx, floats_over(st, ctx, &Panel { what, monitor: 0, from }), (640.0, 600.0)).cx();
+        for floating in [false, true] {
+            st.cfg.bar.floating_panels = floating;
+            for (at, floats_too, middle) in [(StartAt::Auto, floating, 720.0), (StartAt::Button, true, 720.0), (StartAt::Middle, true, 960.0)] {
+                st.cfg.bar.start_at = at;
+                assert_eq!(floats(&st, &What::Start), floats_too);
+                assert_eq!(x(&st, What::Start), middle);
+                // The others do not care.
+                assert_eq!(floats(&st, &What::Home), floating);
+                assert_eq!(x(&st, What::Home), 720.0);
+            }
         }
     }
     #[test]
