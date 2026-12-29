@@ -1,13 +1,15 @@
 //! Volume, outputs, per-app volume, and the live levels behind the music animation.
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
+use crate::route::Routes;
 use crate::util::{process_path, take};
 use crate::Post;
+use smooth_core::hush::{out, Hush};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -25,15 +27,21 @@ pub struct Session {
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
+    /// Id of the output chosen for this program; empty when it goes where the others go, `None` when Windows does not say.
+    pub output: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sound {
     pub volume: f32,
     pub muted: bool,
+    /// Whether all microphones are muted; `None` when there is none, or nobody has asked yet.
+    pub quiet: Option<bool>,
     /// Id of the output in use; empty when there is none.
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    /// The program that `SessionStep` was just for, and how loud it is now.
+    pub stepped: Option<(String, f32)>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -41,12 +49,22 @@ pub enum Cmd {
     Volume(f32),
     /// Change by hundredths.
     Step(i32),
+    /// Let hear how loud it is now.
+    Chime,
     ToggleMute,
     Device(String),
     Session(String, f32),
+    /// Change the volume of one app by hundredths.
+    SessionStep(String, i32),
     SessionMute(String, bool),
+    /// Let one app play on the output with that id, or with an empty one where the others do.
+    SessionOutput(String, String),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
+    /// The same for the microphones.
+    WatchMicrophones(bool),
+    /// Mute every microphone, or let them hear again.
+    MuteMicrophones(bool),
 }
 
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
@@ -143,10 +161,20 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
     }
 }
 
+/// The microphones that are there. This does not listen to any of them.
+fn microphones(e: &IMMDeviceEnumerator) -> Result<Vec<(String, IMMDevice)>> {
+    unsafe {
+        let c = e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        (0..c.GetCount()?).map(|i| c.Item(i).and_then(|d| Ok((take(d.GetId()?), d)))).collect()
+    }
+}
+
 type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
 fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
+    controls_of(&unsafe { d.Activate(CLSCTX_ALL, None)? })
+}
+fn controls_of(m: &IAudioSessionManager2) -> Result<Vec<Control>> {
     unsafe {
-        let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
         let l = m.GetSessionEnumerator()?;
         let mut out = vec![];
         for i in 0..l.GetCount()? {
@@ -164,19 +192,61 @@ fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
         Ok(out)
     }
 }
-fn sessions(d: &IMMDevice) -> Vec<Session> {
-    let mut out: Vec<Session> = vec![];
-    for (c, v, exe) in controls(d).unwrap_or_default() {
-        unsafe {
-            let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive) };
-            match out.iter_mut().find(|o| o.exe == s.exe) {
-                Some(o) => o.playing |= s.playing,
-                None => out.push(s),
-            }
+fn session((c, v, exe): &Control) -> Session {
+    unsafe {
+        Session {
+            exe: exe.clone(),
+            volume: v.GetMasterVolume().unwrap_or(1.0),
+            muted: v.GetMute().is_ok_and(|m| m.as_bool()),
+            playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive),
+            output: None,
         }
     }
-    out.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
-    out
+}
+fn sessions(d: &IMMDevice) -> Vec<Session> {
+    let mut out = vec![];
+    controls(d).unwrap_or_default().iter().for_each(|c| add(&mut out, session(c)));
+    sorted(out)
+}
+/// One line for each program. Where it plays counts more than where it is silent.
+fn add(out: &mut Vec<Session>, s: Session) {
+    match out.iter_mut().find(|o| o.exe == s.exe) {
+        Some(o) if s.playing && !o.playing => *o = s,
+        Some(_) => {}
+        None => out.push(s),
+    }
+}
+fn sorted(mut list: Vec<Session>) -> Vec<Session> {
+    list.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
+    list
+}
+/// The usual output first, then the others: a program can have one of its own.
+fn outputs(e: &IMMDeviceEnumerator, usual: &IMMDevice) -> Vec<IMMDevice> {
+    unsafe {
+        let id = usual.GetId().map(take).unwrap_or_default();
+        let all = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok();
+        let all = all.iter().flat_map(|c| (0..c.GetCount().unwrap_or(0)).filter_map(|i| c.Item(i).ok()));
+        std::iter::once(usual.clone()).chain(all.filter(|d| d.GetId().is_ok_and(|d| take(d) != id))).collect()
+    }
+}
+/// The sessions of one program, wherever it plays.
+fn controls_for(e: &IMMDeviceEnumerator, usual: &IMMDevice, exe: &str) -> Vec<Control> {
+    // The sounds of Windows are there once for each output, and only the usual one is shown.
+    let there = if exe.is_empty() { vec![usual.clone()] } else { outputs(e, usual) };
+    there.iter().flat_map(|d| controls(d).unwrap_or_default()).filter(|c| c.2 == exe).collect()
+}
+fn everywhere(e: &IMMDeviceEnumerator, usual: &IMMDevice, routes: Option<&Routes>) -> Vec<Session> {
+    let mut out = vec![];
+    for (i, d) in outputs(e, usual).iter().enumerate() {
+        for c in controls(d).unwrap_or_default().iter().filter(|c| i == 0 || !c.2.is_empty()) {
+            let mut s = session(c);
+            if !s.exe.is_empty() {
+                s.output = routes.and_then(|r| r.of(unsafe { c.0.GetProcessId() }.ok()?));
+            }
+            add(&mut out, s);
+        }
+    }
+    sorted(out)
 }
 
 /// Tracks which programs use a microphone.
@@ -185,11 +255,14 @@ pub struct Ears {
     listener: ComObject<Listener>,
     /// Our event subscriptions. Must be kept alive, and renewed on each call to `recording`.
     held: Vec<(IAudioSessionManager2, Vec<Control>)>,
+    /// Microphones Windows or a security program keeps from us. Some ask the user every time, so they are left alone
+    /// until they are plugged in anew.
+    refused: Vec<String>,
 }
 impl Ears {
     /// `changed` is called on other threads and must return at once. After it, ask `recording` again.
     pub fn new(changed: impl Fn() + 'static) -> Result<Ears> {
-        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![] };
+        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![], refused: vec![] };
         unsafe { ears.e.RegisterEndpointNotificationCallback(&ears.listener.to_interface::<IMMNotificationClient>())? };
         Ok(ears)
     }
@@ -203,14 +276,30 @@ impl Ears {
                 list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
             }
             let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
-            for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
-                let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let all: Vec<_> = (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()).filter_map(|d| Some((d.GetId().map(take).ok()?, d))).collect();
+            self.refused.retain(|r| all.iter().any(|d| d.0 == *r));
+            for (id, d) in all {
+                if self.refused.contains(&id) {
+                    continue;
+                }
+                let m = match d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if e.code() == E_ACCESSDENIED {
+                            self.refused.push(id);
+                        }
+                        continue;
+                    }
+                };
                 let _ = m.RegisterSessionNotification(&on_new);
-                // Looks unused, but Windows only reports new sessions after we've counted the existing ones...
-                let _ = m.GetSessionEnumerator().and_then(|l| l.GetCount());
-                let list = controls(&d).unwrap_or_default();
-                list.iter().for_each(|c| drop(c.0.RegisterAudioSessionNotification(&on_state)));
-                out.extend(sessions(&d).into_iter().filter(|s| s.playing && !s.exe.is_empty()).map(|s| s.exe));
+                // Windows only reports new sessions after the existing ones have been counted, which this does.
+                let list = controls_of(&m).unwrap_or_default();
+                for (c, _, exe) in &list {
+                    let _ = c.RegisterAudioSessionNotification(&on_state);
+                    if !exe.is_empty() && c.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
+                        out.push(exe.clone());
+                    }
+                }
                 self.held.push((m, list));
             }
         }
@@ -218,6 +307,22 @@ impl Ears {
         out.dedup();
         out
     }
+}
+
+/// The sound Windows plays for a new volume. Whoever has chosen none there hears none.
+fn chime() {
+    let _ = unsafe { PlaySoundW(w!("SystemDefault"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM) };
+}
+/// Ring like the alarm clock of Windows, for a few seconds or until told to stop.
+pub fn ring(on: bool) {
+    let file = HSTRING::from(crate::util::system("..\\Media\\Alarm01.wav"));
+    let _ = unsafe {
+        if on {
+            PlaySoundW(&file, None, SND_FILENAME | SND_ASYNC)
+        } else {
+            PlaySoundW(None, None, SND_PURGE)
+        }
+    };
 }
 
 /// Runs until the sender is dropped.
@@ -236,6 +341,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
+        let mut routes: Option<Routes> = None;
+        let mut listen = false;
+        let mut inputs: Vec<(String, IAudioEndpointVolume)> = vec![];
+        let mut hush = Hush::default();
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
@@ -253,6 +362,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
+            let mut stepped = None;
             if let Some((d, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
@@ -265,19 +375,41 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
                         let _ = v.SetMute(x <= 0.001, std::ptr::null());
                     }
+                    Cmd::Chime => {
+                        if v.GetMute().is_ok_and(|m| !m.as_bool()) {
+                            chime();
+                        }
+                    }
                     Cmd::ToggleMute => {
                         let m = v.GetMute().is_ok_and(|m| m.as_bool());
                         let _ = v.SetMute(!m, std::ptr::null());
                     }
                     Cmd::Session(exe, x) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                        for (_, s, _) in controls_for(&e, d, exe) {
                             let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
                             let _ = s.SetMute(false, std::ptr::null());
                         }
                     }
+                    Cmd::SessionStep(exe, n) => {
+                        for (_, s, _) in controls_for(&e, d, exe) {
+                            let x = ((s.GetMasterVolume().unwrap_or(1.0) * 100.0).round() + *n as f32) / 100.0;
+                            let x = x.clamp(0.0, 1.0);
+                            let _ = s.SetMasterVolume(x, std::ptr::null());
+                            let _ = s.SetMute(x <= 0.001, std::ptr::null());
+                            stepped = Some((exe.clone(), x));
+                        }
+                    }
                     Cmd::SessionMute(exe, m) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                        for (_, s, _) in controls_for(&e, d, exe) {
                             let _ = s.SetMute(*m, std::ptr::null());
+                        }
+                    }
+                    Cmd::SessionOutput(exe, id) => {
+                        let mut pids: Vec<u32> = controls_for(&e, d, exe).iter().filter_map(|c| c.0.GetProcessId().ok()).collect();
+                        pids.sort_unstable();
+                        pids.dedup();
+                        for pid in pids {
+                            routes.iter().for_each(|r| r.set(pid, id));
                         }
                     }
                     _ => {}
@@ -292,15 +424,41 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         }
                     }
                 }
-                Cmd::Watch(w) => watch = *w,
+                Cmd::Watch(w) => {
+                    watch = *w;
+                    if watch && routes.is_none() {
+                        routes = Routes::open();
+                    }
+                }
+                Cmd::WatchMicrophones(w) => listen = *w,
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            let there = if listen { microphones(&e).unwrap_or_default() } else { vec![] };
+            if !there.iter().map(|m| &m.0).eq(inputs.iter().map(|m| &m.0)) {
+                for (_, v) in inputs.drain(..) {
+                    let _ = v.UnregisterControlChangeNotify(&on_volume);
+                }
+                for (id, d) in there {
+                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = v.RegisterControlChangeNotify(&on_volume);
+                        inputs.push((id, v));
+                    }
+                }
+            }
+            let muted = || -> Vec<(String, bool)> { inputs.iter().map(|(id, v)| (id.clone(), v.GetMute().is_ok_and(|m| m.as_bool()))).collect() };
+            if let Cmd::MuteMicrophones(mute) = &next {
+                let list = hush.set(&muted(), *mute);
+                for (_, v) in inputs.iter().filter(|m| list.contains(&m.0)) {
+                    let _ = v.SetMute(*mute, std::ptr::null());
+                }
+            }
+            let quiet = if listen { out(&muted()) } else { last.quiet };
+            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), quiet, stepped, ..Default::default() };
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
                 if watch {
-                    now.sessions = sessions(d);
+                    now.sessions = everywhere(&e, d, routes.as_ref());
                 }
             }
             if now != last {
@@ -322,6 +480,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
+                    (Cmd::SessionStep(a, m), Cmd::SessionStep(b, n)) if a == b => next = Cmd::SessionStep(b.clone(), m + n),
                     _ => {
                         kept = Some(c);
                         break;
@@ -393,6 +552,13 @@ fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, 
     (playing.iter().any(its), usual && peak > 0.0, peak)
 }
 
+/// All channels as one. Headphones that pretend to have eight get music on two of them. The silent ones do not count, or it would
+/// be four times too quiet to dance to.
+fn together(frame: &[f32]) -> f32 {
+    let (sum, loud) = frame.iter().filter(|s| **s != 0.0).fold((0.0, 0), |(sum, n), s| (sum + s, n + 1));
+    sum / loud.max(frame.len().min(2)) as f32
+}
+
 const N: usize = 1024;
 fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
     unsafe {
@@ -425,7 +591,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
                 for i in 0..n as usize {
-                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
+                    let s = if silent { 0.0 } else { together(std::slice::from_raw_parts((p as *const f32).add(i * channels), channels)) };
                     ring[at] = s;
                     at = (at + 1) % N;
                 }
@@ -552,6 +718,13 @@ mod tests {
         assert!(bands(&vec![0.0; N], 0, 48000.0).iter().all(|db| *db < SILENCE + 1.0));
     }
     #[test]
+    fn music_is_as_loud_on_eight_channels_as_on_two() {
+        assert_eq!(together(&[0.5, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), together(&[0.5, 0.3]));
+        // One side of two stays half as loud, and a film on all of them is their average.
+        assert_eq!((together(&[0.5, 0.0]), together(&[0.4]), together(&[0.0; 6])), (0.25, 0.4, 0.0));
+        assert!((together(&[0.4; 8]) - 0.4).abs() < 1e-6);
+    }
+    #[test]
     fn silence_settles_to_exact_zero_and_goes_idle() {
         let mut d = Dance { out: [0.8, 0.6, 0.9, 0.4, 0.5], ..Default::default() };
         let sent: Vec<_> = (0..40).filter_map(|_| d.step([SILENCE; BANDS])).collect();
@@ -574,8 +747,18 @@ mod tests {
         assert!(v[0] < 0.3, "{v:?}");
     }
     #[test]
+    fn a_program_has_one_line_however_many_outputs_it_knows() {
+        let s = |exe: &str, volume, playing| Session { exe: exe.into(), volume, muted: false, playing, output: None };
+        let mut out = vec![];
+        // It played on the usual output, was sent to another one, and left a silent session behind.
+        for x in [s("game", 0.4, false), s("music", 0.7, true), s("game", 0.9, true), s("music", 0.1, false), s("game", 0.2, true)] {
+            add(&mut out, x);
+        }
+        assert_eq!(sorted(out), [s("game", 0.9, true), s("music", 0.7, true)]);
+    }
+    #[test]
     fn the_player_decides_which_output() {
-        let s = |exe: &str, playing| Session { exe: exe.into(), volume: 1.0, muted: false, playing };
+        let s = |exe: &str, playing| Session { exe: exe.into(), volume: 1.0, muted: false, playing, output: None };
         let spotify = [s(r"C:\Apps\Spotify\Spotify.exe", true)];
         let game = [s(r"C:\Games\game.exe", true)];
         let app = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
